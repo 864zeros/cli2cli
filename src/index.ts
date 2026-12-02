@@ -60,7 +60,7 @@ const TOOLS: Tool[] = [
         interactive: {
           type: "boolean",
           description:
-            "Keep session interactive (default true). Set false for one-shot --print mode on claude."
+            "Keep session in interactive TUI mode. Defaults to false (non-interactive -p exec mode) when initial_prompt is provided for claude/agy/gemini so prompts execute reliably; defaults to true when no initial_prompt is given."
         },
         slot: {
           type: "number",

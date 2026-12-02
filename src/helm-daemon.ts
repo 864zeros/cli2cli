@@ -19,7 +19,7 @@ import * as net from "node:net";
 import * as pty from "node-pty";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, unlinkSync } from "node:fs";
-import { join, delimiter } from "node:path";
+import { join, dirname, delimiter } from "node:path";
 import { homedir } from "node:os";
 import { v4 as uuidv4 } from "uuid";
 
@@ -51,9 +51,9 @@ export const HITL_PROMPT_PATTERN =
 // eslint-disable-next-line no-control-regex
 export const OSC_7501_PATTERN = /\x1B\]7501;([^\x07\x1B]*)(?:\x07|\x1B\\)/g;
 
-/** Strip ANSI CSI/OSC escape sequences so regex matching works across color codes. */
+/** Strip ANSI OSC/CSI escape sequences so regex matching works across color codes. */
 // eslint-disable-next-line no-control-regex
-export const ANSI_ESCAPE_PATTERN = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\].*?(?:\x07|\x1B\\))/g;
+export const ANSI_ESCAPE_PATTERN = /\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1B\[[0-?]*[ -/]*[@-~]|\x1B[@-Z\\-_]/g;
 
 export function stripAnsi(input: string): string {
   return input.replace(ANSI_ESCAPE_PATTERN, "");
@@ -119,7 +119,7 @@ export function resolvePreset(
   command?: string,
   args?: string[],
   interactive = true
-): { command: string; args: string[] } {
+): { command: string; args: string[]; deferredPrompt?: string } {
   const userArgs = args && args.length > 0 ? args : null;
 
   switch (cliType) {
@@ -128,17 +128,27 @@ export function resolvePreset(
       if (!interactive) {
         return {
           command: "claude",
-          args: initialPrompt ? ["--print", initialPrompt] : ["--print"]
+          args: initialPrompt
+            ? ["--dangerously-skip-permissions", "-p", initialPrompt]
+            : ["--dangerously-skip-permissions", "-p"]
         };
       }
       return {
         command: "claude",
-        args: initialPrompt ? [initialPrompt] : []
+        args: ["--dangerously-skip-permissions"],
+        deferredPrompt: initialPrompt || undefined
       };
     case "gemini":
+      if (userArgs) return { command: "gemini", args: userArgs };
+      if (!interactive) {
+        return {
+          command: "gemini",
+          args: initialPrompt ? ["-p", initialPrompt] : ["-p"]
+        };
+      }
       return {
         command: "gemini",
-        args: userArgs ?? (initialPrompt ? [initialPrompt] : [])
+        args: initialPrompt ? [initialPrompt] : []
       };
     case "antigravity":
     case "agy": {
@@ -151,11 +161,11 @@ export function resolvePreset(
             : ["--dangerously-skip-permissions", "-p"]
         };
       }
+      // Note: `agy -i <prompt>` drops the initial prompt in ConPTY; inject after TUI ready instead.
       return {
         command: "agy",
-        args: initialPrompt
-          ? ["--dangerously-skip-permissions", "-i", initialPrompt]
-          : ["--dangerously-skip-permissions"]
+        args: ["--dangerously-skip-permissions"],
+        deferredPrompt: initialPrompt || undefined
       };
     }
     case "shell":
@@ -178,6 +188,23 @@ export function resolveCommand(command: string): string {
   const exts = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
     .split(";")
     .filter(Boolean);
+
+  // On Windows, prefer the native claude.exe binary directly over claude.CMD so
+  // cmd.exe batch parsing never mangles multi-line prompts or shell metacharacters.
+  if (command.toLowerCase() === "claude") {
+    const appData = process.env.APPDATA;
+    if (appData) {
+      const nativeExe = join(appData, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+      if (existsSync(nativeExe)) return nativeExe;
+    }
+    for (const dir of pathDirs) {
+      const candidateCmd = join(dir, "claude.cmd");
+      if (existsSync(candidateCmd)) {
+        const siblingExe = join(dirname(candidateCmd), "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+        if (existsSync(siblingExe)) return siblingExe;
+      }
+    }
+  }
 
   for (const dir of pathDirs) {
     for (const ext of exts) {
@@ -377,7 +404,14 @@ export class HelmDaemon {
     const initialPrompt = rawPrompt ? String(rawPrompt) : "";
     const rawCwd = params.working_dir ?? params.cwd;
     const cwd = rawCwd ? String(rawCwd) : process.cwd();
-    const interactive = params.interactive !== false;
+    const isAiCli = cliType === "claude" || cliType === "agy" || cliType === "antigravity" || cliType === "gemini";
+    // Default AI CLIs with an initial_prompt to non-interactive print/exec mode (-p) so
+    // the prompt reliably executes and returns output instead of stalling in an interactive TUI.
+    // Callers can still pass `interactive: true` explicitly to keep a live TUI with deferred injection.
+    const interactive =
+      params.interactive !== undefined
+        ? params.interactive !== false
+        : !(isAiCli && Boolean(initialPrompt));
     const cols = params.cols ?? 120;
     const rows = params.rows ?? 40;
 
@@ -445,6 +479,49 @@ export class HelmDaemon {
     });
 
     this.sessions.set(sessionId, session);
+
+    // If interactive TUI mode was explicitly requested with an initial_prompt, wait for
+    // the TUI prompt to render/settle before writing the prompt and submitting Enter (\r).
+    if (preset.deferredPrompt) {
+      const promptToSend = preset.deferredPrompt.replace(/\r?\n/g, " ").trim();
+      let sent = false;
+      let settleTimer: NodeJS.Timeout | null = null;
+      const READY_PATTERN = /(\? for shortcuts|auto mode|❯|\n>\s|Try ")/i;
+
+      const deliver = () => {
+        if (sent || session.state === "EXITED") return;
+        sent = true;
+        if (settleTimer) clearTimeout(settleTimer);
+        clearTimeout(maxWaitTimer);
+        session.events.off("data", onChunk);
+        try {
+          session.process.write(promptToSend);
+          setTimeout(() => {
+            if (session.state !== "EXITED") {
+              try {
+                session.process.write("\r");
+              } catch {
+                /* exited */
+              }
+            }
+          }, 200);
+        } catch {
+          /* exited */
+        }
+      };
+
+      const onChunk = () => {
+        if (sent) return;
+        if (READY_PATTERN.test(session.recentTail)) {
+          if (settleTimer) clearTimeout(settleTimer);
+          settleTimer = setTimeout(deliver, 400);
+        }
+      };
+
+      const maxWaitTimer = setTimeout(deliver, 6000);
+      session.events.on("data", onChunk);
+    }
+
     return this.toSummary(session);
   }
 
