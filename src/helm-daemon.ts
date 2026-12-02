@@ -141,11 +141,23 @@ export function resolvePreset(
         args: userArgs ?? (initialPrompt ? [initialPrompt] : [])
       };
     case "antigravity":
-    case "agy":
+    case "agy": {
+      if (userArgs) return { command: "agy", args: userArgs };
+      if (!interactive) {
+        return {
+          command: "agy",
+          args: initialPrompt
+            ? ["--dangerously-skip-permissions", "-p", initialPrompt]
+            : ["--dangerously-skip-permissions", "-p"]
+        };
+      }
       return {
         command: "agy",
-        args: userArgs ?? (initialPrompt ? [initialPrompt] : [])
+        args: initialPrompt
+          ? ["--dangerously-skip-permissions", "-i", initialPrompt]
+          : ["--dangerously-skip-permissions"]
       };
+    }
     case "shell":
       return IS_WIN
         ? { command: "cmd.exe", args: userArgs ?? (initialPrompt ? ["/c", initialPrompt] : []) }
@@ -349,7 +361,10 @@ export class HelmDaemon {
   public spawnSession(params: {
     cli_type: string;
     initial_prompt?: string;
+    prompt?: string;
+    instruction?: string;
     working_dir?: string;
+    cwd?: string;
     command?: string;
     args?: string[];
     interactive?: boolean;
@@ -358,8 +373,10 @@ export class HelmDaemon {
     rows?: number;
   }): SessionSummary {
     const cliType = String(params.cli_type);
-    const initialPrompt = params.initial_prompt ? String(params.initial_prompt) : "";
-    const cwd = params.working_dir ? String(params.working_dir) : process.cwd();
+    const rawPrompt = params.initial_prompt ?? params.prompt ?? params.instruction;
+    const initialPrompt = rawPrompt ? String(rawPrompt) : "";
+    const rawCwd = params.working_dir ?? params.cwd;
+    const cwd = rawCwd ? String(rawCwd) : process.cwd();
     const interactive = params.interactive !== false;
     const cols = params.cols ?? 120;
     const rows = params.rows ?? 40;
@@ -475,7 +492,10 @@ export class HelmDaemon {
 
   public writeSession(params: {
     session_id: string;
-    input_text: string;
+    input_text?: string;
+    input?: string;
+    text?: string;
+    message?: string;
     append_newline?: boolean;
   }): { status: string; session_id: string; slot: number; state: SessionState } {
     const session = this.resolveSession(params.session_id);
@@ -483,7 +503,7 @@ export class HelmDaemon {
       throw new Error(`Session ${session.id} (slot ${session.slot}) has already exited.`);
     }
 
-    const text = String(params.input_text ?? "");
+    const text = String(params.input_text ?? params.input ?? params.text ?? params.message ?? "");
     const appendNewline = params.append_newline !== false;
     session.process.write(appendNewline ? `${text}\r` : text);
 

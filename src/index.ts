@@ -189,9 +189,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   try {
     switch (name) {
       case "spawn_cli_session": {
+        const resolvedPrompt =
+          args.initial_prompt ?? args.prompt ?? args.instruction ?? args.command_line;
+        const resolvedCwd = args.working_dir ?? args.cwd ?? process.cwd();
         const res = await helm.request("session.spawn", {
           ...args,
-          working_dir: args.working_dir ?? process.cwd()
+          ...(resolvedPrompt !== undefined ? { initial_prompt: String(resolvedPrompt) } : {}),
+          working_dir: String(resolvedCwd)
         });
         return ok(res);
       }
@@ -207,9 +211,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "write_cli_input": {
+        const resolvedInput =
+          args.input_text ?? args.input ?? args.text ?? args.message ?? "";
         const res = await helm.request("session.write", {
           session_id: String(args.session_id),
-          input_text: String(args.input_text ?? ""),
+          input_text: String(resolvedInput),
           append_newline: args.append_newline !== false
         });
         return ok(res);
